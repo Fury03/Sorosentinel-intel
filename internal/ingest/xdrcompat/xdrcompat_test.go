@@ -374,13 +374,23 @@ func TestXDRCompatHaltsOnUnknownVersion(t *testing.T) {
 	change := mustMarshal(t, xdrtest.Created(xdrtest.Trustline(1, "USDC", 3)))
 	event := mustMarshal(t, approve)
 	body := mustMarshal(t, approve.Body)
+	// The meta version is the leading discriminant. Its four bytes recur later in
+	// the ledger, so it is patched by position rather than searched for.
+	metaVersion := func(v byte) []byte {
+		if good[3] != 2 {
+			t.Fatalf("control ledger is LedgerCloseMeta v%d, want v2", good[3])
+		}
+		raw := bytes.Clone(good)
+		raw[3] = v
+		return raw
+	}
 
 	cases := []struct {
 		name string
 		raw  []byte
 	}{
-		{"LedgerCloseMeta v3", patchByte(t, good, good[:4], 3, 2, 3)},
-		{"LedgerCloseMeta v255", patchByte(t, good, good[:4], 3, 2, 255)},
+		{"LedgerCloseMeta v3", metaVersion(3)},
+		{"LedgerCloseMeta v255", metaVersion(255)},
 		{"TransactionMeta v5", patchByte(t, good, txMeta, 3, 4, 5)},
 		{"ContractEventBody v1", patchByte(t, good, body, 3, 0, 1)},
 		// ContractEvent is ext(4) + contract id (4+32) + type(4) + body.
