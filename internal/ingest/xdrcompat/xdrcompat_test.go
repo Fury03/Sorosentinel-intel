@@ -1,12 +1,15 @@
 package xdrcompat_test
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"errors"
 	"reflect"
 	"testing"
 
 	"github.com/stellar/go-stellar-sdk/xdr"
 
+	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest/xdrcompat"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest/xdrcompat/xdrtest"
 )
@@ -178,6 +181,104 @@ func TestDecodeHalts(t *testing.T) {
 			}
 		})
 	}
+}
+
+// patchByte returns a copy of raw in which the byte at offset into the single
+// occurrence of inner is changed from old to new. The encoder refuses unknown
+// union arms, so a future version is made by patching a valid encoding; old is
+// checked so a wrong offset fails the test instead of silently patching
+// something else.
+func patchByte(t *testing.T, raw, inner []byte, offset int, old, new byte) []byte {
+	t.Helper()
+	if n := bytes.Count(raw, inner); n != 1 {
+		t.Fatalf("encoded value occurs %d times, want exactly 1", n)
+	}
+	out := append([]byte(nil), raw...)
+	at := bytes.Index(raw, inner) + offset
+	if out[at] != old {
+		t.Fatalf("byte at %d is %d, want %d", at, out[at], old)
+	}
+	out[at] = new
+	return out
+}
+
+func mustMarshal(t *testing.T, m interface{ MarshalBinary() ([]byte, error) }) []byte {
+	t.Helper()
+	b, err := m.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// An envelope, meta or event version this build does not know must stop
+// ingestion with a typed halt (AGENTS.md section 7a): never a skipped ledger and
+// never a guessed layout. Every case starts from a ledger that decodes cleanly,
+// changes one discriminant to a value the pinned XDR does not define, and
+// expects ErrUnknownXDR (the unknown_xdr halt kind) with no partial facts.
+func TestXDRCompatHaltsOnUnknownVersion(t *testing.T) {
+	approve := xdrtest.Approve{Token: 1, Owner: xdrtest.AccountAddress(2), Spender: xdrtest.AccountAddress(3),
+		Amount: xdrtest.SmallI128(5), Expiration: xdrtest.U32(9)}.Event()
+	base := xdrtest.Ledger{
+		Seq: 100, Prev: xdrtest.Hash(99),
+		Ops:    []xdr.LedgerEntryChanges{{xdrtest.Created(xdrtest.Trustline(1, "USDC", 3))}},
+		Events: [][]xdr.ContractEvent{{approve}},
+	}
+	good := base.Bytes()
+	if _, err := xdrcompat.Decode(good); err != nil {
+		t.Fatalf("control ledger does not decode: %v", err)
+	}
+	txMeta := mustMarshal(t, base.Meta().V2.TxProcessing[0].TxApplyProcessing)
+	change := mustMarshal(t, xdrtest.Created(xdrtest.Trustline(1, "USDC", 3)))
+	event := mustMarshal(t, approve)
+	body := mustMarshal(t, approve.Body)
+
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{"LedgerCloseMeta v3", patchByte(t, good, good[:4], 3, 2, 3)},
+		{"LedgerCloseMeta v255", patchByte(t, good, good[:4], 3, 2, 255)},
+		{"TransactionMeta v5", patchByte(t, good, txMeta, 3, 4, 5)},
+		{"ContractEventBody v1", patchByte(t, good, body, 3, 0, 1)},
+		// ContractEvent is ext(4) + contract id (4+32) + type(4) + body.
+		{"ContractEventType 7", patchByte(t, good, event, 43, 1, 7)},
+		{"LedgerEntryChangeType 9", patchByte(t, good, change, 3, 0, 9)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := xdrcompat.Decode(c.raw)
+			if !errors.Is(err, xdrcompat.ErrUnknownXDR) {
+				t.Fatalf("Decode err = %v, want ErrUnknownXDR", err)
+			}
+			if !ingest.IsHalt(err) || ingest.HaltKind(err) != ingest.HaltUnknownXDR {
+				t.Errorf("err = %v is not an unknown_xdr halt (kind %q)", err, ingest.HaltKind(err))
+			}
+			if !reflect.DeepEqual(got, xdrcompat.Ledger{}) {
+				t.Errorf("a halted decode returned facts: %+v", got)
+			}
+			// Modules shares the gate; it must not read contract code out of a
+			// ledger whose layout is unknown.
+			if mods, err := xdrcompat.Modules(c.raw); !errors.Is(err, xdrcompat.ErrUnknownXDR) || mods != nil {
+				t.Errorf("Modules = %v, %v; want ErrUnknownXDR", mods, err)
+			}
+		})
+	}
+
+	// A newer protocol is a halt of its own kind, and the gate sits exactly at
+	// MaxProtocol: that protocol is accepted, the next one is not.
+	t.Run("protocol gate", func(t *testing.T) {
+		at := xdrtest.Ledger{Seq: 7, Prev: xdrtest.Hash(6), Protocol: xdrcompat.MaxProtocol}.Bytes()
+		if got, err := xdrcompat.Decode(at); err != nil || got.Protocol != xdrcompat.MaxProtocol {
+			t.Fatalf("protocol %d: %+v, %v", xdrcompat.MaxProtocol, got, err)
+		}
+		for _, p := range []uint32{xdrcompat.MaxProtocol + 1, xdrcompat.MaxProtocol + 100, 1<<32 - 1} {
+			_, err := xdrcompat.Decode(xdrtest.Ledger{Seq: 7, Prev: xdrtest.Hash(6), Protocol: p}.Bytes())
+			if !errors.Is(err, xdrcompat.ErrUnsupportedProtocol) || ingest.HaltKind(err) != ingest.HaltUnsupportedProtocol {
+				t.Errorf("protocol %d: err = %v", p, err)
+			}
+		}
+	})
 }
 
 // encodeLoosely encodes meta with its TransactionMeta version patched after
