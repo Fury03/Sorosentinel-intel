@@ -183,6 +183,148 @@ func TestDecodeHalts(t *testing.T) {
 	}
 }
 
+// feeBumpLedger is a ledger whose one transaction is a fee-bump: outer fee
+// source 1 wraps an inner v1 transaction from account 2 holding a contract
+// upload, a contract deployment and an operation that is neither. The
+// transaction's meta carries an approve event emitted by the inner operations.
+func feeBumpLedger(t *testing.T, code []byte, outer xdr.TransactionResultCode) (xdr.LedgerCloseMeta, xdr.TransactionEnvelope) {
+	t.Helper()
+	hash := xdr.Hash(sha256.Sum256(code))
+	invoke := func(fn xdr.HostFunction) xdr.Operation {
+		return xdr.Operation{Body: xdr.OperationBody{Type: xdr.OperationTypeInvokeHostFunction,
+			InvokeHostFunctionOp: &xdr.InvokeHostFunctionOp{HostFunction: fn}}}
+	}
+	ops := []xdr.Operation{
+		invoke(xdr.HostFunction{Type: xdr.HostFunctionTypeHostFunctionTypeUploadContractWasm, Wasm: &code}),
+		invoke(xdr.HostFunction{Type: xdr.HostFunctionTypeHostFunctionTypeCreateContract, CreateContract: &xdr.CreateContractArgs{
+			ContractIdPreimage: xdr.ContractIdPreimage{Type: xdr.ContractIdPreimageTypeContractIdPreimageFromAddress,
+				FromAddress: &xdr.ContractIdPreimageFromAddress{Address: *xdrtest.AccountAddress(2).Address}},
+			Executable: xdr.ContractExecutable{Type: xdr.ContractExecutableTypeContractExecutableWasm, WasmHash: &hash},
+		}}),
+		{Body: xdr.OperationBody{Type: xdr.OperationTypeBumpSequence, BumpSequenceOp: &xdr.BumpSequenceOp{BumpTo: 5}}},
+	}
+	env := xdr.TransactionEnvelope{Type: xdr.EnvelopeTypeEnvelopeTypeTxFeeBump, FeeBump: &xdr.FeeBumpTransactionEnvelope{
+		Tx: xdr.FeeBumpTransaction{
+			FeeSource: xdr.MustMuxedAddress(xdrtest.Address(1)),
+			Fee:       1000,
+			InnerTx: xdr.FeeBumpTransactionInnerTx{Type: xdr.EnvelopeTypeEnvelopeTypeTx, V1: &xdr.TransactionV1Envelope{
+				Tx: xdr.Transaction{SourceAccount: xdr.MustMuxedAddress(xdrtest.Address(2)), Fee: 500, Operations: ops},
+			}},
+		},
+	}}
+	approve := xdrtest.Approve{Token: 4, Owner: xdrtest.AccountAddress(2), Spender: xdrtest.AccountAddress(3),
+		Amount: xdrtest.SmallI128(25), Expiration: xdrtest.U32(900)}.Event()
+	meta := xdrtest.Ledger{Seq: 100, Prev: xdrtest.Hash(99), Events: [][]xdr.ContractEvent{{approve}}}.Meta()
+	meta.V2.TxSet = xdr.GeneralizedTransactionSet{V: 1, V1TxSet: &xdr.TransactionSetV1{Phases: []xdr.TransactionPhase{{
+		V: 0, V0Components: &[]xdr.TxSetComponent{{
+			Type:                  xdr.TxSetComponentTypeTxsetCompTxsMaybeDiscountedFee,
+			TxsMaybeDiscountedFee: &xdr.TxSetComponentTxsMaybeDiscountedFee{Txs: []xdr.TransactionEnvelope{env}},
+		}},
+	}}}}
+	meta.V2.TxProcessing[0].Result.Result = xdr.TransactionResult{Result: xdr.TransactionResultResult{
+		Code: outer,
+		InnerResultPair: &xdr.InnerTransactionResultPair{Result: xdr.InnerTransactionResult{
+			Result: xdr.InnerTransactionResultResult{Code: xdr.TransactionResultCodeTxSuccess, Results: &[]xdr.OperationResult{}},
+		}},
+	}}
+	return meta, env
+}
+
+// A fee-bump has an outer fee source and an inner transaction with its own
+// source and operations (ARCHITECTURE EC1). Ingestion must keep both: the
+// envelope survives the exact round trip, the facts from the inner operations
+// are extracted, each inner operation is readable, and an inner envelope that
+// is not decodable halts with the typed XDR error instead of yielding a
+// partial transaction. This build's Facts do not carry the fee source itself
+// (only Guard decodes transactions), so the fee source is checked on the
+// envelope that the strict decode accepted.
+func TestXDRCompatFeeBumpExtraction(t *testing.T) {
+	code := []byte{0, 97, 115, 109, 1, 0, 0, 0}
+	meta, env := feeBumpLedger(t, code, xdr.TransactionResultCodeTxFeeBumpInnerSuccess)
+	raw := mustMarshal(t, meta)
+
+	got, err := xdrcompat.Decode(raw)
+	if err != nil {
+		t.Fatalf("Decode fee-bump ledger: %v", err)
+	}
+	wantApproval := xdrcompat.Approval{Token: xdrtest.Contract(4), Owner: xdrtest.Address(2),
+		Spender: xdrtest.Address(3), Amount: "25", ExpirationLedger: 900}
+	if !reflect.DeepEqual(got.Facts.Approvals, []xdrcompat.Approval{wantApproval}) {
+		t.Errorf("approvals = %+v, want the inner operations' approve event", got.Facts.Approvals)
+	}
+
+	// The decoded envelope still has the outer fee source and all inner ops.
+	var decoded xdr.LedgerCloseMeta
+	if err := xdr.SafeUnmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	comps := *decoded.V2.TxSet.V1TxSet.Phases[0].V0Components
+	fb := comps[0].TxsMaybeDiscountedFee.Txs[0].FeeBump.Tx
+	if fb.FeeSource.Address() != xdrtest.Address(1) {
+		t.Errorf("fee source = %s, want %s", fb.FeeSource.Address(), xdrtest.Address(1))
+	}
+	inner := fb.InnerTx.V1.Tx
+	if inner.SourceAccount.Address() != xdrtest.Address(2) || fb.FeeSource.Address() == inner.SourceAccount.Address() {
+		t.Errorf("inner source = %s; must be kept apart from the fee source", inner.SourceAccount.Address())
+	}
+	if len(inner.Operations) != 3 {
+		t.Fatalf("inner operations = %d, want 3", len(inner.Operations))
+	}
+
+	// Every inner operation is extracted against the outer result. The
+	// transaction result of a fee-bump is the outer one, and it is successful
+	// only when the inner transaction was.
+	returned := xdrtest.ContractAddress(7)
+	txMeta := xdr.TransactionMeta{V: 4, V4: &xdr.TransactionMetaV4{SorobanMeta: &xdr.SorobanTransactionMetaV2{ReturnValue: &returned}}}
+	result := decoded.V2.TxProcessing[0].Result.Result
+	type effect struct {
+		ok   bool
+		hash [32]byte
+		id   string
+	}
+	want := []effect{
+		{true, sha256.Sum256(code), ""},
+		{true, sha256.Sum256(code), xdrtest.Contract(7)},
+		{false, [32]byte{}, ""},
+	}
+	for i, op := range inner.Operations {
+		e, ok, err := xdrcompat.ContractAndWasm(op, result, txMeta)
+		if err != nil || (effect{ok, e.WasmHash, e.ContractID}) != want[i] {
+			t.Errorf("inner op %d: effect %+v ok=%v err=%v, want %+v", i, e, ok, err, want[i])
+		}
+	}
+	// A fee-bump whose inner transaction failed has no effects, however the
+	// inner operations read.
+	for _, code := range []xdr.TransactionResultCode{xdr.TransactionResultCodeTxFeeBumpInnerFailed, xdr.TransactionResultCodeTxInsufficientBalance} {
+		failed := xdr.TransactionResult{Result: xdr.TransactionResultResult{Code: code}}
+		for i, op := range inner.Operations {
+			if e, ok, err := xdrcompat.ContractAndWasm(op, failed, txMeta); ok || err != nil {
+				t.Errorf("%v, inner op %d: effect %+v ok=%v err=%v; a failed transaction has none", code, i, e, ok, err)
+			}
+		}
+	}
+
+	// Malformed inner envelope: an inner transaction that is itself a
+	// fee-bump (type 5) is not a legal arm, and a ledger cut inside the
+	// envelope is not decodable. Both halt with the typed error.
+	bad := map[string][]byte{
+		"inner envelope type is fee-bump": patchByte(t, raw, mustMarshal(t, env.FeeBump.Tx.InnerTx), 3, byte(xdr.EnvelopeTypeEnvelopeTypeTx), byte(xdr.EnvelopeTypeEnvelopeTypeTxFeeBump)),
+		"inner envelope type is unknown":  patchByte(t, raw, mustMarshal(t, env.FeeBump.Tx.InnerTx), 3, byte(xdr.EnvelopeTypeEnvelopeTypeTx), 99),
+		"cut inside the inner envelope":   raw[:bytes.Index(raw, mustMarshal(t, env.FeeBump.Tx.InnerTx))+40],
+	}
+	for name, b := range bad {
+		t.Run(name, func(t *testing.T) {
+			got, err := xdrcompat.Decode(b)
+			if !errors.Is(err, xdrcompat.ErrUnknownXDR) || !ingest.IsHalt(err) {
+				t.Fatalf("Decode err = %v, want a halting ErrUnknownXDR", err)
+			}
+			if !reflect.DeepEqual(got, xdrcompat.Ledger{}) {
+				t.Errorf("halted decode returned facts: %+v", got)
+			}
+		})
+	}
+}
+
 // patchByte returns a copy of raw in which the byte at offset into the single
 // occurrence of inner is changed from old to new. The encoder refuses unknown
 // union arms, so a future version is made by patching a valid encoding; old is
